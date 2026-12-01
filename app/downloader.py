@@ -122,7 +122,9 @@ def _common_ydl_opts(use_youtube_fallback: bool = False) -> dict[str, Any]:
     if use_youtube_fallback:
         opts["extractor_args"] = {
             "youtube": {
-                "player_client": ["tv", "web_embedded", "mweb", "android_vr"],
+                # Retry with clients supported by current yt-dlp releases. Keep
+                # tv_samsung first because recent releases use it by default.
+                "player_client": ["tv_samsung", "web_embedded", "mweb"],
             }
         }
     return opts
