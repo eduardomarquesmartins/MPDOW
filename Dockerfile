@@ -11,14 +11,25 @@ RUN apt-get update && \
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
-WORKDIR /app
+RUN useradd -m -u 1000 user
 
-COPY pyproject.toml uv.lock ./
+USER user
+
+ENV HOME=/home/user \
+    PATH="/home/user/.local/bin:$PATH" \
+    CLOUD_MODE=1 \
+    DOWNLOADS_DIR=/tmp/mp3-downloader/downloads \
+    DATA_DIR=/tmp/mp3-downloader/data \
+    PORT=7860
+
+WORKDIR /home/user/app
+
+COPY --chown=user:user pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev
 
-COPY app ./app
-COPY static ./static
+COPY --chown=user:user app ./app
+COPY --chown=user:user static ./static
 
-EXPOSE 8000
+EXPOSE 7860
 
-CMD ["sh", "-c", "uv run --no-sync uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+CMD ["sh", "-c", "uv run --no-sync uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-7860}"]

@@ -1,3 +1,13 @@
+---
+title: MP3 Downloader
+emoji: 🎵
+colorFrom: green
+colorTo: gray
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # MP3 Downloader
 
 Aplicação web local em Python (FastAPI) para extrair e converter áudio em MP3 de páginas de vídeo e áudio suportadas pelo `yt-dlp` (como YouTube, SoundCloud e dezenas de outros sites).
@@ -44,6 +54,26 @@ Sites de mídia mudam com frequência. Para atualizar o `yt-dlp` para a versão 
 uv lock --upgrade-package yt-dlp
 uv sync --python 3.13
 ```
+
+## Como subir o projeto online (Hugging Face Spaces — 16 GB RAM grátis)
+
+Este projeto está configurado para rodar no **Hugging Face Spaces** com `sdk: docker`, porta `7860` e usuário não-root (`UID 1000`), oferecendo **2 vCPUs e 16 GB de RAM gratuitos** — bem mais folgado que os 512 MB do Render Free.
+
+### Passo a passo no Hugging Face Spaces
+1. Acesse [https://huggingface.co/new-space](https://huggingface.co/new-space) e faça login.
+2. Em **Space name**, digite `mp3-downloader` (ou o nome que preferir).
+3. Em **Select the Space SDK**, escolha **Docker** → **Blank**.
+4. Em **Space hardware**, deixe **CPU basic · 2 vCPU · 16 GB (Free)**.
+5. Clique em **Create Space**.
+6. No seu computador (dentro de `C:\Users\Eduardo\Desktop\mp3-downloader`), adicione o repositório do Space e envie o código:
+   ```powershell
+   git remote add hf https://huggingface.co/spaces/SEU_USUARIO_HF/mp3-downloader
+   git push hf main
+   ```
+   *(Ao pedir senha no `git push`, use um Access Token do Hugging Face com permissão **Write** criado em `Settings -> Access Tokens`.)*
+7. Aguarde o build terminar — o app abrirá direto na página do Space.
+
+---
 
 ## Como subir o projeto online (Render + Docker)
 

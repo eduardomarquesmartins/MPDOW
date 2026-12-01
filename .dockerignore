@@ -1,3 +1,4 @@
+.git/
 .venv/
 downloads/
 data/
@@ -9,4 +10,5 @@ __pycache__/
 start.bat
 start.ps1
 desktop_app.py
+render.yaml
 tests/
