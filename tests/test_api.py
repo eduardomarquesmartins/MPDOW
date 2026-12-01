@@ -1,0 +1,227 @@
+"""Testes automatizados da API do MP3 Downloader."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+
+
+@pytest.fixture()
+def client_and_app(tmp_path: Path):
+    db_path = tmp_path / "data" / "history.db"
+    downloads_dir = tmp_path / "downloads"
+    app = create_app(db_path=db_path, downloads_dir=downloads_dir, max_workers=1)
+    with TestClient(app) as client:
+        yield client, app
+
+
+def test_health_endpoint(client_and_app):
+    client, _ = client_and_app
+    response = client.get("/api/health")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "ok"
+    assert isinstance(data["yt_dlp_version"], str) and len(data["yt_dlp_version"]) > 0
+    assert "ffmpeg_available" in data
+    assert "downloads_dir" in data
+    assert isinstance(data["local_mode"], bool)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file:///etc/passwd",
+        "not-a-url",
+        "-x --exec calc.exe",
+        "ftp://example.com/audio.mp3",
+        "https://no-dot-domain/track",
+    ],
+)
+def test_invalid_urls_rejected(client_and_app, bad_url: str):
+    client, _ = client_and_app
+    inspect_res = client.post("/api/inspect", json={"url": bad_url})
+    assert inspect_res.status_code in (400, 422)
+
+    create_res = client.post(
+        "/api/downloads",
+        json={"urls": [bad_url], "bitrate": "192", "allow_playlist": False},
+    )
+    assert create_res.status_code in (400, 422)
+
+
+def test_invalid_bitrate_rejected(client_and_app):
+    client, _ = client_and_app
+    response = client.post(
+        "/api/downloads",
+        json={"urls": ["https://example.com/watch?v=123"], "bitrate": "999"},
+    )
+    assert response.status_code == 422
+
+
+def test_inspect_url_with_mocked_yt_dlp(client_and_app):
+    client, _ = client_and_app
+
+    class DummyYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.opts = opts
+
+        def __enter__(self) -> "DummyYDL":
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+            assert download is False
+            return {
+                "title": "Faixa de Teste",
+                "uploader": "Canal Exemplo",
+                "thumbnail": "https://img.example.com/thumb.jpg",
+                "duration": 185,
+                "extractor_key": "Youtube",
+            }
+
+    with patch("app.downloader.yt_dlp.YoutubeDL", DummyYDL):
+        response = client.post(
+            "/api/inspect",
+            json={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
+        )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["title"] == "Faixa de Teste"
+    assert data["uploader"] == "Canal Exemplo"
+    assert data["duration"] == 185
+    assert data["site"] == "Youtube"
+    assert data["is_playlist"] is False
+    assert data["entry_count"] == 1
+
+
+def test_download_lifecycle_serve_and_delete(client_and_app):
+    client, app = client_and_app
+    manager = app.state.manager
+    repo = app.state.repo
+
+    with patch.object(manager._executor, "submit"):
+        create_res = client.post(
+            "/api/downloads",
+            json={
+                "urls": ["https://www.youtube.com/watch?v=abc123"],
+                "bitrate": "320",
+                "allow_playlist": False,
+            },
+        )
+
+    assert create_res.status_code == 201
+    jobs = create_res.json()
+    assert len(jobs) == 1
+    job_id = jobs[0]["id"]
+
+    job_dir = manager.downloads_dir / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    mp3_path = job_dir / "Musica Teste.mp3"
+    mp3_bytes = b"ID3dummy-mp3-content"
+    mp3_path.write_bytes(mp3_bytes)
+
+    repo.update_job(
+        job_id,
+        title="Musica Teste",
+        status="completed",
+        progress=100.0,
+        file_path=str(mp3_path),
+        download_filename="Musica Teste.mp3",
+        file_size=len(mp3_bytes),
+    )
+
+    attachment_res = client.get(f"/api/downloads/{job_id}/file")
+    assert attachment_res.status_code == 200
+    assert attachment_res.content == mp3_bytes
+    assert attachment_res.headers["content-type"].startswith("audio/mpeg")
+    assert "attachment" in attachment_res.headers.get("content-disposition", "")
+
+    inline_res = client.get(f"/api/downloads/{job_id}/file?inline=1")
+    assert inline_res.status_code == 200
+    assert inline_res.content == mp3_bytes
+    assert "attachment" not in inline_res.headers.get("content-disposition", "")
+
+    delete_res = client.delete(f"/api/downloads/{job_id}")
+    assert delete_res.status_code == 200
+    assert delete_res.json() == {"deleted": True}
+    assert not job_dir.exists()
+    assert repo.get_job(job_id) is None
+
+
+def test_file_endpoint_blocks_path_traversal(client_and_app, tmp_path: Path):
+    client, app = client_and_app
+    repo = app.state.repo
+
+    outside_file = tmp_path / "secret.mp3"
+    outside_file.write_bytes(b"secret-data")
+
+    job = repo.create_job(
+        job_id="traversal01",
+        url="https://example.com/track",
+        bitrate="192",
+        status="queued",
+    )
+    repo.update_job(
+        job["id"],
+        status="completed",
+        progress=100.0,
+        file_path=str(outside_file),
+        download_filename="secret.mp3",
+    )
+
+    res = client.get(f"/api/downloads/{job['id']}/file")
+    assert res.status_code == 403
+
+
+def test_open_downloads_endpoint(client_and_app):
+    client, app = client_and_app
+    with patch("app.main.os.startfile", create=True) as mocked_startfile:
+        res = client.post("/api/open-downloads")
+
+    assert res.status_code == 200
+    data = res.json()
+    assert data["opened"] is True
+    assert data["path"] == str(app.state.manager.downloads_dir)
+    mocked_startfile.assert_called_once_with(str(app.state.manager.downloads_dir))
+
+
+def test_desktop_app_helpers(tmp_path: Path):
+    import socket
+    import desktop_app
+
+    port = desktop_app.find_free_port(preferred=0)
+    assert isinstance(port, int) and port > 0
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy_sock:
+        busy_sock.bind(("127.0.0.1", 0))
+        busy_port = busy_sock.getsockname()[1]
+        fallback_port = desktop_app.find_free_port(preferred=busy_port)
+        assert fallback_port != busy_port
+        assert fallback_port > 0
+
+    fake_prog_x86 = tmp_path / "pf86"
+    fake_edge = fake_prog_x86 / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+    fake_edge.parent.mkdir(parents=True, exist_ok=True)
+    fake_edge.write_bytes(b"")
+
+    with patch.dict(
+        "os.environ",
+        {
+            "ProgramFiles(x86)": str(fake_prog_x86),
+            "ProgramFiles": str(tmp_path / "pf"),
+            "LOCALAPPDATA": str(tmp_path / "local"),
+        },
+        clear=False,
+    ):
+        found = desktop_app.find_app_browser()
+        assert found == str(fake_edge)
+

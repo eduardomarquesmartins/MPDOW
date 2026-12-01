@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MP3 Downloader</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 18V5l12-2v13"></path>
+            <circle cx="6" cy="18" r="3"></circle>
+            <circle cx="18" cy="16" r="3"></circle>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title-row">
+            <h1>MP3 Downloader</h1>
+            <span class="env-pill" id="badge-mode">LOCAL</span>
+          </div>
+          <p class="subtitle">Extração e conversão de áudio em MP3</p>
+        </div>
+      </div>
+
+      <div class="system-badges" id="system-badges">
+        <button type="button" class="btn btn-secondary btn-sm" id="open-downloads-btn">
+          Abrir pasta MP3
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <div class="alert alert-warning hidden" id="ffmpeg-alert" role="alert">
+      <strong>FFmpeg não encontrado:</strong> a conversão para MP3 depende do FFmpeg instalado no sistema.
+      Verifique se <code>ffmpeg</code> está disponível e reinicie o servidor.
+    </div>
+
+    <main class="main-grid">
+      <section class="panel composer-panel" aria-labelledby="composer-title">
+        <div class="panel-head">
+          <div>
+            <span class="eyebrow">EXTRATOR DE ÁUDIO</span>
+            <h2 id="composer-title">Novo download</h2>
+          </div>
+        </div>
+
+        <form id="download-form" novalidate>
+          <label class="field-label" for="urls-input">
+            URLs das páginas (uma por linha)
+          </label>
+          <textarea
+            id="urls-input"
+            rows="4"
+            placeholder="https://www.youtube.com/watch?v=...&#10;https://soundcloud.com/..."
+            required
+          ></textarea>
+
+          <div class="controls-row">
+            <div class="control-group">
+              <label class="field-label" for="bitrate-select">Qualidade do MP3</label>
+              <select id="bitrate-select">
+                <option value="128">128 kbps · Compacto</option>
+                <option value="192" selected>192 kbps · Padrão</option>
+                <option value="256">256 kbps · Alta</option>
+                <option value="320">320 kbps · Máxima</option>
+              </select>
+            </div>
+
+            <label class="checkbox-label" for="playlist-checkbox">
+              <input type="checkbox" id="playlist-checkbox" />
+              <span>Baixar playlist inteira (até 50 faixas)</span>
+            </label>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary btn-pill" id="submit-btn">
+              Baixar MP3
+            </button>
+            <button type="button" class="btn btn-secondary" id="inspect-btn">
+              Pré-visualizar
+            </button>
+          </div>
+
+          <p class="form-feedback hidden" id="form-feedback" role="status"></p>
+        </form>
+
+        <div class="preview-card hidden" id="preview-card">
+          <div class="preview-header">
+            <img id="preview-thumb" class="preview-thumb hidden" alt="Miniatura do conteúdo" />
+            <div class="preview-meta">
+              <div class="preview-tags">
+                <span class="tag" id="preview-site">Site</span>
+                <span class="tag tag-accent hidden" id="preview-playlist-tag">Playlist</span>
+              </div>
+              <h3 id="preview-title"></h3>
+              <p class="preview-sub" id="preview-sub"></p>
+            </div>
+            <button type="button" class="btn-icon" id="close-preview-btn" title="Fechar pré-visualização">✕</button>
+          </div>
+          <div class="preview-playlist-box hidden" id="preview-playlist-box">
+            <p class="playlist-notice" id="playlist-notice"></p>
+            <ul class="playlist-list" id="playlist-list"></ul>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel queue-panel" aria-labelledby="queue-title">
+        <div class="queue-header">
+          <div>
+            <span class="eyebrow">BIBLIOTECA &amp; DEPLOY</span>
+            <h2 id="queue-title">Fila e Histórico</h2>
+            <p class="queue-summary" id="queue-summary">0 itens</p>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <div class="filter-tabs" role="tablist" aria-label="Filtrar downloads">
+            <button type="button" class="tab active" data-filter="all">Todos</button>
+            <button type="button" class="tab" data-filter="active">Em andamento</button>
+            <button type="button" class="tab" data-filter="completed">Concluídos</button>
+            <button type="button" class="tab" data-filter="failed">Erros</button>
+          </div>
+
+          <input
+            type="search"
+            id="search-input"
+            class="search-input"
+            placeholder="Buscar título, canal ou URL..."
+            aria-label="Buscar downloads"
+          />
+        </div>
+
+        <div class="empty-state" id="empty-state">
+          <div class="empty-icon" aria-hidden="true">♪</div>
+          <p>Nenhuma faixa na biblioteca ainda</p>
+          <span>Cole uma ou mais URLs ao lado e clique em <strong>Baixar MP3</strong>.</span>
+        </div>
+
+        <div class="jobs-list" id="jobs-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

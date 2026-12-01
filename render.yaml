@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: mp3-downloader
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: CLOUD_MODE
+        value: "1"
+      - key: DOWNLOADS_DIR
+        value: /tmp/mp3-downloader/downloads
+      - key: DATA_DIR
+        value: /tmp/mp3-downloader/data

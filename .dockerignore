@@ -1,0 +1,12 @@
+.venv/
+downloads/
+data/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+*.lnk
+start.bat
+start.ps1
+desktop_app.py
+tests/
