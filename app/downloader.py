@@ -16,9 +16,11 @@ import yt_dlp
 
 from app.config import (
     ALLOWED_BITRATES,
+    IS_CLOUD_MODE,
     MAX_PLAYLIST_ITEMS,
     MAX_WORKERS,
     find_ffmpeg_dir,
+    resolve_cookies_file,
     validate_http_url,
 )
 from app.database import JobRepository
@@ -77,12 +79,48 @@ def _extract_thumbnail(info: dict[str, Any]) -> str | None:
     return None
 
 
+def _is_youtube_player_or_bot_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(
+        marker in text
+        for marker in (
+            "failed to extract any player response",
+            "sign in to confirm",
+            "confirm you're not a bot",
+            "confirm you’re not a bot",
+        )
+    )
+
+
 def _clean_error_message(exc: Exception) -> str:
     msg = str(exc).strip()
     msg = re.sub(r"\x1b\[[0-9;]*m", "", msg)
     if msg.startswith("ERROR:"):
         msg = msg[len("ERROR:") :].strip()
+    if _is_youtube_player_or_bot_error(exc):
+        return (
+            f"{msg} (O YouTube bloqueou a requisição vinda deste servidor; "
+            "configure YTDLP_COOKIES_B64 nas variáveis de ambiente do servidor ou use o app desktop local.)"
+        )
     return msg or "Falha inesperada ao processar o download."
+
+
+def _common_ydl_opts(use_youtube_fallback: bool = False) -> dict[str, Any]:
+    opts: dict[str, Any] = {
+        "geo_bypass": True,
+        "socket_timeout": 30,
+        "retries": 3,
+    }
+    cookies_path = resolve_cookies_file()
+    if cookies_path:
+        opts["cookiefile"] = cookies_path
+    if use_youtube_fallback:
+        opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["tv", "web_embedded", "mweb", "android_vr"],
+            }
+        }
+    return opts
 
 
 class DownloadManager:
@@ -154,14 +192,21 @@ class DownloadManager:
     def inspect_url(self, url: str) -> dict[str, Any]:
         """Extrai metadados de uma URL ou playlist sem baixar o arquivo."""
         valid_url = validate_http_url(url)
-        ydl_opts = {
+        base_opts = {
             "quiet": True,
             "no_warnings": True,
             "extract_flat": "in_playlist",
             "skip_download": True,
         }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(valid_url, download=False)
+
+        try:
+            with yt_dlp.YoutubeDL({**base_opts, **_common_ydl_opts(False)}) as ydl:
+                info = ydl.extract_info(valid_url, download=False)
+        except yt_dlp.utils.DownloadError as exc:
+            if not _is_youtube_player_or_bot_error(exc):
+                raise
+            with yt_dlp.YoutubeDL({**base_opts, **_common_ydl_opts(True)}) as ydl:
+                info = ydl.extract_info(valid_url, download=False)
 
         if not isinstance(info, dict):
             raise ValueError("Não foi possível obter informações dessa página.")
@@ -348,11 +393,28 @@ class DownloadManager:
         job_dir.mkdir(parents=True, exist_ok=True)
         last_emit = 0.0
         metadata: dict[str, Any] = {}
+        metadata_saved = False
+
+        def save_metadata_from_info(info_dict: dict[str, Any] | None) -> None:
+            nonlocal metadata, metadata_saved
+            if metadata_saved or not isinstance(info_dict, dict):
+                return
+            metadata = {
+                "title": info_dict.get("title") or job.get("title"),
+                "uploader": info_dict.get("uploader") or info_dict.get("channel") or job.get("uploader"),
+                "thumbnail": _extract_thumbnail(info_dict) or job.get("thumbnail"),
+                "duration": info_dict.get("duration") or job.get("duration"),
+                "site": info_dict.get("extractor_key") or info_dict.get("extractor") or job.get("site"),
+            }
+            metadata_saved = True
+            self._update_and_publish(job_id, **metadata)
 
         def progress_hook(data: dict[str, Any]) -> None:
             nonlocal last_emit
             if cancel_event.is_set():
                 raise DownloadCancelledError("Download cancelado pelo usuário.")
+
+            save_metadata_from_info(data.get("info_dict"))
 
             status = data.get("status")
             now = time.monotonic()
@@ -391,49 +453,50 @@ class DownloadManager:
                     eta=None,
                 )
 
+        def build_ydl_opts(use_youtube_fallback: bool) -> dict[str, Any]:
+            opts: dict[str, Any] = {
+                "format": "bestaudio/best",
+                "noplaylist": True,
+                "outtmpl": str(job_dir / "%(title).120B.%(ext)s"),
+                "restrictfilenames": False,
+                "windowsfilenames": True,
+                "ffmpeg_location": ffmpeg_dir,
+                "quiet": True,
+                "no_warnings": True,
+                "postprocessors": [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": "mp3",
+                        "preferredquality": job["bitrate"],
+                    },
+                    {
+                        "key": "FFmpegMetadata",
+                        "add_metadata": True,
+                    },
+                ],
+                "progress_hooks": [progress_hook],
+                "postprocessor_hooks": [postprocessor_hook],
+                **_common_ydl_opts(use_youtube_fallback),
+            }
+            if IS_CLOUD_MODE:
+                opts["postprocessor_args"] = {"ffmpeg": ["-threads", "1"]}
+            return opts
+
         self._update_and_publish(job_id, status="downloading", progress=0.0, error=None)
 
-        ydl_opts = {
-            "format": "bestaudio/best",
-            "noplaylist": True,
-            "outtmpl": str(job_dir / "%(title).120B.%(ext)s"),
-            "restrictfilenames": False,
-            "windowsfilenames": True,
-            "ffmpeg_location": ffmpeg_dir,
-            "quiet": True,
-            "no_warnings": True,
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": job["bitrate"],
-                },
-                {
-                    "key": "FFmpegMetadata",
-                    "add_metadata": True,
-                },
-            ],
-            "progress_hooks": [progress_hook],
-            "postprocessor_hooks": [postprocessor_hook],
-        }
-
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(job["url"], download=False)
-                if isinstance(info, dict):
-                    metadata = {
-                        "title": info.get("title") or job.get("title"),
-                        "uploader": info.get("uploader") or info.get("channel") or job.get("uploader"),
-                        "thumbnail": _extract_thumbnail(info) or job.get("thumbnail"),
-                        "duration": info.get("duration") or job.get("duration"),
-                        "site": info.get("extractor_key") or info.get("extractor") or job.get("site"),
-                    }
-                    self._update_and_publish(job_id, **metadata)
-
-                if cancel_event.is_set():
-                    raise DownloadCancelledError("Download cancelado pelo usuário.")
-
-                ydl.download([job["url"]])
+            try:
+                with yt_dlp.YoutubeDL(build_ydl_opts(False)) as ydl:
+                    info = ydl.extract_info(job["url"], download=True)
+                    save_metadata_from_info(info)
+            except yt_dlp.utils.DownloadError as exc:
+                if cancel_event.is_set() or not _is_youtube_player_or_bot_error(exc):
+                    raise
+                shutil.rmtree(job_dir, ignore_errors=True)
+                job_dir.mkdir(parents=True, exist_ok=True)
+                with yt_dlp.YoutubeDL(build_ydl_opts(True)) as ydl:
+                    info = ydl.extract_info(job["url"], download=True)
+                    save_metadata_from_info(info)
 
             if cancel_event.is_set():
                 raise DownloadCancelledError("Download cancelado pelo usuário.")

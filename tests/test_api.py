@@ -225,3 +225,56 @@ def test_desktop_app_helpers(tmp_path: Path):
         found = desktop_app.find_app_browser()
         assert found == str(fake_edge)
 
+
+def test_resolve_cookies_file_from_b64(tmp_path: Path):
+    import base64
+    from app.config import resolve_cookies_file
+
+    sample = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tTEST\t1\n"
+    encoded = base64.b64encode(sample.encode("utf-8")).decode("ascii")
+
+    with patch.dict("os.environ", {"YTDLP_COOKIES_B64": encoded, "YTDLP_COOKIES_FILE": ""}, clear=False):
+        cookie_path = resolve_cookies_file(data_dir=tmp_path)
+
+    assert cookie_path is not None
+    assert Path(cookie_path).read_text(encoding="utf-8") == sample
+
+
+def test_inspect_url_retries_with_youtube_fallback(client_and_app):
+    import yt_dlp
+    client, _ = client_and_app
+    seen_opts: list[dict[str, Any]] = []
+
+    class FallbackDummyYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.opts = opts
+            seen_opts.append(opts)
+
+        def __enter__(self) -> "FallbackDummyYDL":
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+            if "extractor_args" not in self.opts:
+                raise yt_dlp.utils.DownloadError("Failed to extract any player response")
+            return {
+                "title": "Video com Fallback",
+                "uploader": "Canal",
+                "duration": 90,
+                "extractor_key": "Youtube",
+            }
+
+    with patch("app.downloader.yt_dlp.YoutubeDL", FallbackDummyYDL):
+        res = client.post(
+            "/api/inspect",
+            json={"url": "https://www.youtube.com/watch?v=37ceCVo9vV8"},
+        )
+
+    assert res.status_code == 200
+    assert res.json()["title"] == "Video com Fallback"
+    assert len(seen_opts) == 2
+    assert "youtube" in seen_opts[1]["extractor_args"]
+
+

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import shutil
 from pathlib import Path
@@ -16,7 +17,28 @@ STATIC_DIR = BASE_DIR / "static"
 ALLOWED_BITRATES = ("128", "192", "256", "320")
 DEFAULT_BITRATE = "192"
 MAX_PLAYLIST_ITEMS = 50
-MAX_WORKERS = 2
+IS_CLOUD_MODE = bool(os.environ.get("CLOUD_MODE") or os.environ.get("RENDER"))
+MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "1" if IS_CLOUD_MODE else "2"))
+
+
+def resolve_cookies_file(data_dir: Path | None = None) -> str | None:
+    """Resolve caminho de cookies.txt via YTDLP_COOKIES_FILE ou YTDLP_COOKIES_B64."""
+    cookies_file = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
+    if cookies_file:
+        path = Path(cookies_file)
+        if path.is_file():
+            return str(path)
+
+    cookies_b64 = os.environ.get("YTDLP_COOKIES_B64", "").strip()
+    if cookies_b64:
+        target_dir = Path(data_dir) if data_dir is not None else DATA_DIR
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_path = target_dir / "cookies.txt"
+        decoded = base64.b64decode(cookies_b64.encode("ascii"))
+        target_path.write_bytes(decoded)
+        return str(target_path)
+
+    return None
 
 
 def _has_ffmpeg_binaries(directory: Path) -> tuple[bool, bool]:
