@@ -10,6 +10,7 @@ from typing import Any
 
 JOB_COLUMNS = (
     "id",
+    "session_id",
     "url",
     "title",
     "uploader",
@@ -49,12 +50,13 @@ class JobRepository:
         return conn
 
     def init_db(self) -> None:
-        """Cria a tabela de jobs se ainda não existir."""
+        """Cria a tabela de jobs e migra colunas se necessário."""
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL DEFAULT 'local',
                     url TEXT NOT NULL,
                     title TEXT,
                     uploader TEXT,
@@ -75,8 +77,19 @@ class JobRepository:
                 )
                 """
             )
+            columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+            if "session_id" not in columns:
+                conn.execute(
+                    "ALTER TABLE jobs ADD COLUMN session_id TEXT NOT NULL DEFAULT 'local'"
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs (created_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_session_created ON jobs (session_id, created_at DESC)"
             )
             conn.commit()
 
@@ -87,6 +100,7 @@ class JobRepository:
         url: str,
         bitrate: str,
         status: str = "queued",
+        session_id: str = "local",
         title: str | None = None,
         uploader: str | None = None,
         thumbnail: str | None = None,
@@ -99,12 +113,13 @@ class JobRepository:
             conn.execute(
                 """
                 INSERT INTO jobs (
-                    id, url, title, uploader, thumbnail, duration, site,
+                    id, session_id, url, title, uploader, thumbnail, duration, site,
                     bitrate, status, progress, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
+                    session_id,
                     url,
                     title,
                     uploader,
@@ -144,27 +159,62 @@ class JobRepository:
                 return None
         return self.get_job(job_id)
 
-    def get_job(self, job_id: str) -> dict[str, Any] | None:
-        """Busca um job pelo ID."""
+    def get_job(self, job_id: str, session_id: str | None = None) -> dict[str, Any] | None:
+        """Busca um job pelo ID (opcionalmente restrito à sessão)."""
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if session_id is not None:
+                row = conn.execute(
+                    "SELECT * FROM jobs WHERE id = ? AND session_id = ?",
+                    (job_id, session_id),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             return dict(row) if row is not None else None
 
-    def list_jobs(self, limit: int = 100) -> list[dict[str, Any]]:
+    def list_jobs(
+        self,
+        limit: int = 100,
+        session_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Lista os jobs ordenados do mais recente para o mais antigo."""
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+            if session_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM jobs WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (session_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
             return [dict(row) for row in rows]
 
-    def delete_job(self, job_id: str) -> bool:
+    def delete_job(self, job_id: str, session_id: str | None = None) -> bool:
         """Remove um job do banco e retorna True se existia."""
         with self._lock, self._connect() as conn:
-            cursor = conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+            if session_id is not None:
+                cursor = conn.execute(
+                    "DELETE FROM jobs WHERE id = ? AND session_id = ?",
+                    (job_id, session_id),
+                )
+            else:
+                cursor = conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
             conn.commit()
             return cursor.rowcount > 0
+
+    def list_expired_jobs(self, cutoff_iso: str) -> list[dict[str, Any]]:
+        """Lista jobs finalizados com atualização anterior ao corte especificado."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE status IN ('completed', 'failed', 'cancelled')
+                  AND updated_at < ?
+                """,
+                (cutoff_iso,),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     def mark_interrupted_jobs_failed(self) -> int:
         """Marca jobs que ficaram ativos de uma execução anterior como falhos."""

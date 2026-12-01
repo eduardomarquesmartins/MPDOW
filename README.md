@@ -89,8 +89,9 @@ Este projeto já inclui [Dockerfile](Dockerfile) e [render.yaml](render.yaml) pr
 4. Clique em **Deploy** e aguarde a URL pública `https://<seu-app>.onrender.com`.
 
 > **Observações para servidor na nuvem:**
-> - No plano gratuito do Render, o armazenamento em `/tmp` é temporário (ao reiniciar ou hibernar o container, arquivos e histórico são limpos — baixe o MP3 assim que concluir).
-> - Alguns sites (como YouTube) podem aplicar bloqueios ou exigir verificação de bot em IPs de datacenters cloud.
+> - No modo nuvem (`CLOUD_MODE=1` ou `RENDER`), cada usuário externo recebe automaticamente um cookie de sessão anônimo (`mp3_session_id`), mantendo sua fila/histórico isolados dos demais usuários.
+> - Os arquivos finalizados são limpos automaticamente após `FILE_TTL_MINUTES` (padrão `30` minutos na nuvem; `0` desativa no modo local).
+> - Para liberar o YouTube em IPs de datacenter, configure `YTDLP_PROXY` (URL de proxy residencial HTTP/SOCKS5) ou `YTDLP_COOKIES_B64` (cookies em Base64) nas variáveis de ambiente do servidor.
 
 ## Testes
 

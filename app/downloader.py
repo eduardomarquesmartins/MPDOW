@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from app.config import (
     MAX_WORKERS,
     find_ffmpeg_dir,
     resolve_cookies_file,
+    resolve_proxy_url,
     validate_http_url,
 )
 from app.database import JobRepository
@@ -111,6 +113,9 @@ def _common_ydl_opts(use_youtube_fallback: bool = False) -> dict[str, Any]:
         "socket_timeout": 30,
         "retries": 3,
     }
+    proxy_url = resolve_proxy_url()
+    if proxy_url:
+        opts["proxy"] = proxy_url
     cookies_path = resolve_cookies_file()
     if cookies_path:
         opts["cookiefile"] = cookies_path
@@ -141,7 +146,7 @@ class DownloadManager:
         )
         self._lock = threading.RLock()
         self._cancel_events: dict[str, threading.Event] = {}
-        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._subscribers: dict[asyncio.Queue[dict[str, Any]], str | None] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
 
     def set_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
@@ -149,30 +154,38 @@ class DownloadManager:
         with self._lock:
             self._loop = loop
 
-    def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
+    def subscribe(self, session_id: str | None = None) -> asyncio.Queue[dict[str, Any]]:
         """Registra um assinante SSE e retorna sua fila de eventos."""
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=200)
         with self._lock:
-            self._subscribers.add(queue)
+            self._subscribers[queue] = session_id
         return queue
 
     def unsubscribe(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
         """Remove um assinante SSE."""
         with self._lock:
-            self._subscribers.discard(queue)
+            self._subscribers.pop(queue, None)
 
-    def _publish(self, event_type: str, payload: dict[str, Any]) -> None:
+    def _publish(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        session_id: str | None = None,
+    ) -> None:
         with self._lock:
             loop = self._loop
-            subscribers = list(self._subscribers)
+            subscribers = list(self._subscribers.items())
 
         if loop is None or loop.is_closed() or not subscribers:
             return
 
+        target_session = session_id if session_id is not None else payload.get("session_id")
         message = {"event": event_type, "data": payload}
 
         def _dispatch() -> None:
-            for queue in subscribers:
+            for queue, sub_session in subscribers:
+                if sub_session is not None and target_session is not None and sub_session != target_session:
+                    continue
                 try:
                     queue.put_nowait(message)
                 except asyncio.QueueFull:
@@ -186,7 +199,7 @@ class DownloadManager:
     def _update_and_publish(self, job_id: str, **fields: Any) -> dict[str, Any] | None:
         updated = self.repo.update_job(job_id, **fields)
         if updated is not None:
-            self._publish("job_updated", updated)
+            self._publish("job_updated", updated, session_id=updated.get("session_id"))
         return updated
 
     def inspect_url(self, url: str) -> dict[str, Any]:
@@ -252,6 +265,7 @@ class DownloadManager:
         urls: list[str],
         bitrate: str = "192",
         allow_playlist: bool = False,
+        session_id: str = "local",
     ) -> list[dict[str, Any]]:
         """Valida e enfileira uma ou mais URLs para extração em MP3."""
         if bitrate not in ALLOWED_BITRATES:
@@ -299,6 +313,7 @@ class DownloadManager:
                 url=item["url"],
                 bitrate=bitrate,
                 status="queued",
+                session_id=session_id,
                 title=item.get("title"),
                 uploader=item.get("uploader"),
                 thumbnail=item.get("thumbnail"),
@@ -307,15 +322,15 @@ class DownloadManager:
             )
             with self._lock:
                 self._cancel_events[job_id] = threading.Event()
-            self._publish("job_updated", job)
+            self._publish("job_updated", job, session_id=session_id)
             self._executor.submit(self._run_job, job_id)
             created_jobs.append(job)
 
         return created_jobs
 
-    def retry_job(self, job_id: str) -> dict[str, Any] | None:
+    def retry_job(self, job_id: str, session_id: str | None = None) -> dict[str, Any] | None:
         """Reenfileira um job que falhou ou foi cancelado."""
-        job = self.repo.get_job(job_id)
+        job = self.repo.get_job(job_id, session_id=session_id)
         if job is None:
             return None
         if job["status"] in {"queued", "downloading", "converting"}:
@@ -342,8 +357,12 @@ class DownloadManager:
             self._executor.submit(self._run_job, job_id)
         return updated
 
-    def delete_job(self, job_id: str) -> bool:
+    def delete_job(self, job_id: str, session_id: str | None = None) -> bool:
         """Cancela (se ativo) e remove o job do histórico e do disco."""
+        job = self.repo.get_job(job_id, session_id=session_id)
+        if job is None:
+            return False
+
         with self._lock:
             cancel_event = self._cancel_events.get(job_id)
             if cancel_event is not None:
@@ -352,13 +371,28 @@ class DownloadManager:
         job_dir = self.downloads_dir / job_id
         shutil.rmtree(job_dir, ignore_errors=True)
 
-        deleted = self.repo.delete_job(job_id)
+        deleted = self.repo.delete_job(job_id, session_id=session_id)
         with self._lock:
             self._cancel_events.pop(job_id, None)
 
         if deleted:
-            self._publish("job_deleted", {"id": job_id})
+            self._publish("job_deleted", {"id": job_id}, session_id=job.get("session_id"))
         return deleted
+
+    def cleanup_expired_jobs(self, ttl_minutes: int) -> int:
+        """Remove downloads finalizados mais antigos que ttl_minutes."""
+        if ttl_minutes <= 0:
+            return 0
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=ttl_minutes)).isoformat()
+        expired = self.repo.list_expired_jobs(cutoff)
+        removed = 0
+        for job in expired:
+            job_id = job["id"]
+            shutil.rmtree(self.downloads_dir / job_id, ignore_errors=True)
+            if self.repo.delete_job(job_id):
+                self._publish("job_deleted", {"id": job_id}, session_id=job.get("session_id"))
+                removed += 1
+        return removed
 
     def shutdown(self) -> None:
         """Sinaliza cancelamento para downloads ativos e encerra o executor."""

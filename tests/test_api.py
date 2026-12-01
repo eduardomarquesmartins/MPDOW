@@ -285,3 +285,117 @@ def test_inspect_url_retries_with_youtube_fallback(client_and_app):
     assert "youtube" in seen_opts[1]["extractor_args"]
 
 
+def test_session_isolation_for_external_users(tmp_path: Path):
+    app = create_app(
+        db_path=tmp_path / "data" / "history.db",
+        downloads_dir=tmp_path / "downloads",
+        max_workers=1,
+        isolate_sessions=True,
+        file_ttl_minutes=0,
+    )
+    with TestClient(app) as client_a, TestClient(app) as client_b:
+        manager = app.state.manager
+        repo = app.state.repo
+
+        with patch.object(manager._executor, "submit"):
+            res_a = client_a.post(
+                "/api/downloads",
+                json={"urls": ["https://example.com/audio-a"], "bitrate": "192"},
+            )
+        assert res_a.status_code == 201
+        job_id = res_a.json()[0]["id"]
+
+        job_dir = manager.downloads_dir / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        mp3_path = job_dir / "track.mp3"
+        mp3_path.write_bytes(b"ID3test")
+        repo.update_job(
+            job_id,
+            status="completed",
+            progress=100.0,
+            file_path=str(mp3_path),
+            download_filename="track.mp3",
+            file_size=7,
+        )
+
+        # Usuário A vê e baixa normalmente
+        assert len(client_a.get("/api/downloads").json()) == 1
+        assert client_a.get(f"/api/downloads/{job_id}/file").status_code == 200
+
+        # Usuário B não vê e recebe 404 ao tentar acessar/baixar/reenviar/deletar
+        assert client_b.get("/api/downloads").json() == []
+        assert client_b.get(f"/api/downloads/{job_id}/file").status_code == 404
+        assert client_b.post(f"/api/downloads/{job_id}/retry").status_code == 404
+        assert client_b.delete(f"/api/downloads/{job_id}").status_code == 404
+
+        # Usuário A consegue deletar
+        assert client_a.delete(f"/api/downloads/{job_id}").status_code == 200
+        assert not job_dir.exists()
+
+
+def test_cleanup_expired_jobs_ttl(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+
+    app = create_app(
+        db_path=tmp_path / "data" / "history.db",
+        downloads_dir=tmp_path / "downloads",
+        max_workers=1,
+        isolate_sessions=True,
+        file_ttl_minutes=30,
+    )
+    with TestClient(app):
+        repo = app.state.repo
+        manager = app.state.manager
+
+        old_dir = manager.downloads_dir / "oldjob1"
+        old_dir.mkdir(parents=True, exist_ok=True)
+        (old_dir / "old.mp3").write_bytes(b"old")
+        repo.create_job(
+            job_id="oldjob1",
+            url="https://example.com/old",
+            bitrate="192",
+            status="completed",
+            session_id="sess_a",
+        )
+        old_time = (datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat()
+        with repo._lock, repo._connect() as conn:
+            conn.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (old_time, "oldjob1"))
+            conn.commit()
+
+        new_dir = manager.downloads_dir / "newjob1"
+        new_dir.mkdir(parents=True, exist_ok=True)
+        (new_dir / "new.mp3").write_bytes(b"new")
+        repo.create_job(
+            job_id="newjob1",
+            url="https://example.com/new",
+            bitrate="192",
+            status="completed",
+            session_id="sess_b",
+        )
+
+        removed = manager.cleanup_expired_jobs(30)
+        assert removed == 1
+        assert not old_dir.exists()
+        assert repo.get_job("oldjob1") is None
+        assert new_dir.exists()
+        assert repo.get_job("newjob1") is not None
+
+
+def test_proxy_config_and_health(client_and_app):
+    from app.downloader import _common_ydl_opts
+
+    client, _ = client_and_app
+    proxy_url = "http://user:secret@proxy.example.com:8080"
+    with patch.dict("os.environ", {"YTDLP_PROXY": proxy_url}, clear=False):
+        opts = _common_ydl_opts()
+        res = client.get("/api/health")
+
+    assert opts["proxy"] == proxy_url
+    assert res.status_code == 200
+    data = res.json()
+    assert data["proxy_configured"] is True
+    assert "secret" not in str(data)
+    assert "proxy.example.com" not in str(data)
+
+
+

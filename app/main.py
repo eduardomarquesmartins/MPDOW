@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import re
+import secrets
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,13 +24,19 @@ from app.config import (
     DB_PATH,
     DEFAULT_BITRATE,
     DOWNLOADS_DIR,
+    FILE_TTL_MINUTES,
+    IS_CLOUD_MODE,
     MAX_WORKERS,
     STATIC_DIR,
     find_ffmpeg_dir,
+    resolve_proxy_url,
     validate_http_url,
 )
 from app.database import JobRepository
 from app.downloader import DownloadManager
+
+SESSION_COOKIE_NAME = "mp3_session_id"
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{12,64}$")
 
 
 class InspectRequest(BaseModel):
@@ -46,10 +55,14 @@ def create_app(
     downloads_dir: Path = DOWNLOADS_DIR,
     static_dir: Path = STATIC_DIR,
     max_workers: int = MAX_WORKERS,
+    isolate_sessions: bool | None = None,
+    file_ttl_minutes: int | None = None,
 ) -> FastAPI:
     """Fábrica da aplicação FastAPI (facilita testes isolados)."""
     repo = JobRepository(db_path)
     manager = DownloadManager(repo=repo, downloads_dir=downloads_dir, max_workers=max_workers)
+    use_session_isolation = IS_CLOUD_MODE if isolate_sessions is None else isolate_sessions
+    ttl_minutes = FILE_TTL_MINUTES if file_ttl_minutes is None else file_ttl_minutes
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
@@ -58,15 +71,62 @@ def create_app(
         manager.set_loop(asyncio.get_running_loop())
         app_instance.state.repo = repo
         app_instance.state.manager = manager
+
+        cleanup_task: asyncio.Task[None] | None = None
+
+        async def _periodic_cleanup() -> None:
+            while True:
+                await asyncio.sleep(300)
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(manager.cleanup_expired_jobs, ttl_minutes)
+
+        if ttl_minutes > 0:
+            cleanup_task = asyncio.create_task(_periodic_cleanup())
+
         try:
             yield
         finally:
+            if cleanup_task is not None:
+                cleanup_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await cleanup_task
             manager.shutdown()
             manager.set_loop(None)
 
     app = FastAPI(title="MP3 Downloader", lifespan=lifespan)
     app.state.repo = repo
     app.state.manager = manager
+
+    @app.middleware("http")
+    async def session_middleware(request: Request, call_next):
+        if not use_session_isolation:
+            request.state.session_id = "local"
+            return await call_next(request)
+
+        raw_sid = request.cookies.get(SESSION_COOKIE_NAME, "")
+        if _SESSION_ID_RE.match(raw_sid):
+            sid = raw_sid
+            should_set_cookie = False
+        else:
+            sid = secrets.token_urlsafe(18)
+            should_set_cookie = True
+
+        request.state.session_id = sid
+        response = await call_next(request)
+        if should_set_cookie:
+            is_https = (
+                request.url.scheme == "https"
+                or request.headers.get("x-forwarded-proto") == "https"
+            )
+            response.set_cookie(
+                key=SESSION_COOKIE_NAME,
+                value=sid,
+                httponly=True,
+                samesite="lax",
+                secure=is_https,
+                max_age=60 * 60 * 24 * 30,
+            )
+        return response
 
     if static_dir.is_dir():
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
@@ -95,6 +155,9 @@ def create_app(
             "ffmpeg_path": ffmpeg_path,
             "deno_available": shutil.which("deno") is not None,
             "cookies_configured": cookies_configured,
+            "proxy_configured": bool(resolve_proxy_url()),
+            "session_isolation": use_session_isolation,
+            "file_ttl_minutes": ttl_minutes,
             "downloads_dir": str(manager.downloads_dir),
             "local_mode": local_mode,
         }
@@ -135,11 +198,14 @@ def create_app(
             ) from exc
 
     @app.get("/api/downloads")
-    async def list_downloads() -> list[dict[str, object]]:
-        return repo.list_jobs()
+    async def list_downloads(request: Request) -> list[dict[str, object]]:
+        return repo.list_jobs(session_id=request.state.session_id)
 
     @app.post("/api/downloads", status_code=201)
-    async def create_downloads(payload: CreateDownloadsRequest) -> list[dict[str, object]]:
+    async def create_downloads(
+        request: Request,
+        payload: CreateDownloadsRequest,
+    ) -> list[dict[str, object]]:
         if payload.bitrate not in ALLOWED_BITRATES:
             raise HTTPException(
                 status_code=422,
@@ -154,6 +220,7 @@ def create_app(
                 payload.urls,
                 payload.bitrate,
                 payload.allow_playlist,
+                request.state.session_id,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -165,10 +232,11 @@ def create_app(
 
     @app.get("/api/downloads/{job_id}/file")
     async def get_download_file(
+        request: Request,
         job_id: str,
         inline: int = Query(default=0),
     ) -> FileResponse:
-        job = repo.get_job(job_id)
+        job = repo.get_job(job_id, session_id=request.state.session_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Download não encontrado.")
         if job["status"] != "completed" or not job.get("file_path"):
@@ -191,9 +259,9 @@ def create_app(
         )
 
     @app.post("/api/downloads/{job_id}/retry")
-    async def retry_download(job_id: str) -> dict[str, object]:
+    async def retry_download(request: Request, job_id: str) -> dict[str, object]:
         try:
-            job = manager.retry_job(job_id)
+            job = manager.retry_job(job_id, session_id=request.state.session_id)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if job is None:
@@ -201,14 +269,14 @@ def create_app(
         return job
 
     @app.delete("/api/downloads/{job_id}")
-    async def delete_download(job_id: str) -> dict[str, bool]:
-        if not manager.delete_job(job_id):
+    async def delete_download(request: Request, job_id: str) -> dict[str, bool]:
+        if not manager.delete_job(job_id, session_id=request.state.session_id):
             raise HTTPException(status_code=404, detail="Download não encontrado.")
         return {"deleted": True}
 
     @app.get("/api/events")
     async def stream_events(request: Request) -> StreamingResponse:
-        queue = manager.subscribe()
+        queue = manager.subscribe(session_id=request.state.session_id)
 
         async def event_generator() -> AsyncIterator[str]:
             try:

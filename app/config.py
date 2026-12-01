@@ -20,6 +20,13 @@ DEFAULT_BITRATE = "192"
 MAX_PLAYLIST_ITEMS = 50
 IS_CLOUD_MODE = bool(os.environ.get("CLOUD_MODE") or os.environ.get("RENDER"))
 MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "1" if IS_CLOUD_MODE else "2"))
+FILE_TTL_MINUTES = int(os.environ.get("FILE_TTL_MINUTES", "30" if IS_CLOUD_MODE else "0"))
+
+
+def resolve_proxy_url() -> str | None:
+    """Retorna a URL de proxy configurada em YTDLP_PROXY, se existir."""
+    proxy = os.environ.get("YTDLP_PROXY", "").strip()
+    return proxy or None
 
 
 def resolve_cookies_file(data_dir: Path | None = None) -> str | None:
