@@ -30,6 +30,8 @@ def test_health_endpoint(client_and_app):
     assert isinstance(data["yt_dlp_version"], str) and len(data["yt_dlp_version"]) > 0
     assert "ffmpeg_available" in data
     assert "downloads_dir" in data
+    assert isinstance(data["deno_available"], bool)
+    assert isinstance(data["cookies_configured"], bool)
     assert isinstance(data["local_mode"], bool)
 
 
@@ -232,8 +234,13 @@ def test_resolve_cookies_file_from_b64(tmp_path: Path):
 
     sample = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tTEST\t1\n"
     encoded = base64.b64encode(sample.encode("utf-8")).decode("ascii")
+    encoded_with_breaks = f"  {encoded[:12]}\n{encoded[12:24]}\r\n{encoded[24:]}  "
 
-    with patch.dict("os.environ", {"YTDLP_COOKIES_B64": encoded, "YTDLP_COOKIES_FILE": ""}, clear=False):
+    with patch.dict(
+        "os.environ",
+        {"YTDLP_COOKIES_B64": encoded_with_breaks, "YTDLP_COOKIES_FILE": ""},
+        clear=False,
+    ):
         cookie_path = resolve_cookies_file(data_dir=tmp_path)
 
     assert cookie_path is not None

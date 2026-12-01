@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
@@ -83,11 +84,17 @@ def create_app(
         local_mode = os.name == "nt" and not bool(
             os.environ.get("CLOUD_MODE") or os.environ.get("RENDER")
         )
+        cookies_configured = bool(
+            os.environ.get("YTDLP_COOKIES_B64", "").strip()
+            or os.environ.get("YTDLP_COOKIES_FILE", "").strip()
+        )
         return {
             "status": "ok",
             "yt_dlp_version": yt_dlp.version.__version__,
             "ffmpeg_available": ffmpeg_path is not None,
             "ffmpeg_path": ffmpeg_path,
+            "deno_available": shutil.which("deno") is not None,
+            "cookies_configured": cookies_configured,
             "downloads_dir": str(manager.downloads_dir),
             "local_mode": local_mode,
         }

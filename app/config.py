@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import os
 import shutil
 from pathlib import Path
@@ -29,13 +30,18 @@ def resolve_cookies_file(data_dir: Path | None = None) -> str | None:
         if path.is_file():
             return str(path)
 
-    cookies_b64 = os.environ.get("YTDLP_COOKIES_B64", "").strip()
+    cookies_b64 = "".join(os.environ.get("YTDLP_COOKIES_B64", "").split())
     if cookies_b64:
         target_dir = Path(data_dir) if data_dir is not None else DATA_DIR
         target_dir.mkdir(parents=True, exist_ok=True)
         target_path = target_dir / "cookies.txt"
-        decoded = base64.b64decode(cookies_b64.encode("ascii"))
-        target_path.write_bytes(decoded)
+        tmp_path = target_dir / "cookies.txt.tmp"
+        try:
+            decoded = base64.b64decode(cookies_b64.encode("ascii"), validate=True)
+        except (binascii.Error, UnicodeEncodeError) as exc:
+            raise ValueError("Variável YTDLP_COOKIES_B64 inválida (Base64 malformado).") from exc
+        tmp_path.write_bytes(decoded)
+        tmp_path.replace(target_path)
         return str(target_path)
 
     return None
